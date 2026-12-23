@@ -167,7 +167,27 @@ jobs:
 
         lunch ${{ env.MAKEFILE_NAME }}
 
-        if ! mka adbd ${{ env.BUILD_TARGET }}image -j$(nproc --all); then
+        # Log memory and disk every minute. Stop the build before it can take
+        # the whole runner down, because a dead runner leaves no log at all.
+        echo 'vm.swappiness=30' | sudo tee /etc/sysctl.d/99-build.conf >/dev/null && sudo sysctl -q -p /etc/sysctl.d/99-build.conf
+        (
+          while sleep 60; do
+            mem=$(awk '/^(MemAvailable|SwapFree)/{s+=$2} END{print int(s/1024)}' /proc/meminfo)
+            disk=$(df -m --output=avail . | tail -1 | tr -d ' ')
+            echo "[watch $(date +%T)] free memory+swap ${mem} MB, free disk ${disk} MB, load $(cut -d' ' -f1 /proc/loadavg)"
+            if [ "$mem" -lt 3000 ] || [ "$disk" -lt 1500 ]; then
+              echo "::error::Stopping the build: memory+swap ${mem} MB, disk ${disk} MB left"
+              ps -eo rss,etime,args --sort=-rss | head -8 | cut -c1-200
+              pkill -TERM -x ninja; pkill -TERM -x soong_build; pkill -TERM -x java
+              break
+            fi
+          done
+        ) &
+        WATCH=$!
+        trap 'kill $WATCH 2>/dev/null || true' EXIT
+        renice -n 10 -p $$ >/dev/null
+
+        if ! mka adbd ${{ env.BUILD_TARGET }}image -j3; then
           /tmp/send_msg.sh "Build failed for ${{ env.DEVICE_NAME }} (${{ env.DEVICE_TREE_BRANCH }})\n[View Workflow Run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           exit 1
         fi
